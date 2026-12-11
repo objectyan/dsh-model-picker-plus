@@ -1065,6 +1065,21 @@ check('switchable-effort rows drop the redundant reasoning pill', (() => {
     String(keys[4] ?? '').startsWith('provider:'), JSON.stringify(keys));
   check('tab container wraps instead of clipping overflow',
     menuJson.includes('"flexWrap":"wrap"') && !menuJson.includes('"overflowX":"hidden"'));
+  // 筛选/排序工具条钉在滚动列表顶部：滚动模型列表时不再跟着滚走。
+  // 病灶是能力胶囊 + 用量排序和列表同处一个 overflowY:auto 容器；修法是
+  // 给两者套 position:sticky 的固定层，锚点用 data-toolbar-sticky 标记。
+  // 默认 menuTree 停在推荐页（不渲染能力胶囊），故强制 viewMode='all'
+  // （状态下标 9）再渲染，确保工具条真的出现在树里。
+  const allViewTree = modules.react.__withState(new Map([
+    [1, true], // open
+    [4, { left: 0, bottom: 0, width: 640, maxHeight: 560 }], // menuPos
+    [9, 'all'], // viewMode：全部模型 → 能力胶囊可见
+  ]), () => reg.component({ locked: false, ...share }));
+  const stickyBars = findNodes(allViewTree, node => node.props?.['data-toolbar-sticky'] === 'true');
+  check('capability + sort toolbar is pinned with a sticky wrapper',
+    stickyBars.length === 1 && stickyBars[0].props.style?.position === 'sticky'
+      && stickyBars[0].props.style?.top === 0,
+    `stickyWrappers=${stickyBars.length}`);
 }
 // 装箱函数：核心不变量「显示数 + 折叠数 === 总数」，任何宽度下都不许丢厂家。
 {
@@ -1187,7 +1202,7 @@ check('vendor tab label carries a model count pill', menuJson.includes('"data-co
 
 console.log('\n== 用量展示与排序 ==');
 {
-  const { formatTokens, formatDuration, usageForRow, sortRowsByUsage, usageBadge } = plugin.__test;
+  const { formatTokens, formatDuration, usageForRow, sortRowsByUsage, sortModelsByUsage, usageBadge } = plugin.__test;
 
   check('formatTokens 紧凑化', formatTokens(999) === '999'
     && formatTokens(1234) === '1.2K'
@@ -1237,6 +1252,18 @@ console.log('\n== 用量展示与排序 ==');
   check('无任何用量记录时不重排', (() => {
     const out = sortRowsByUsage(rows, {}, 'usageCalls');
     return ids(out) === 'deepseek-v4-pro,deepseek-v4-flash,minimax,never-used';
+  })());
+  // 分组视图（全部模型）此前没接排序：点「按调用」没反应。sortModelsByUsage
+  // 是它和厂家视图共用的入口——钉住它能覆盖用户实际点的那个视图。
+  check('分组视图的模型按用量重排（全部模型/厂家视图共用）', (() => {
+    const models = [
+      { id: 'deepseek-v4-flash' }, { id: 'deepseek-v4-pro' }, { id: 'never-used' },
+    ];
+    const group = { id: 'deepseek' };
+    const sorted = sortModelsByUsage(models, group, usageIndex, 'usageCalls');
+    return sorted.map(m => m.id).join(',') === 'deepseek-v4-pro,deepseek-v4-flash,never-used'
+      // 无维度时原样返回，保持目录顺序不抖动。
+      && sortModelsByUsage(models, group, usageIndex, null) === models;
   })());
 
   const t = (key) => `[${key}]`;

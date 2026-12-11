@@ -2143,7 +2143,7 @@ window.__ModuleLoader__.load({
     const memo = React.memo ?? (component => component);
 
     const NS = 'model-picker-plus';
-    const VERSION = '0.7.3';
+    const VERSION = '0.7.4';
     const RECENTS_KEY = 'dsh-model-picker-plus:recents';
     const FAVORITES_KEY = 'dsh-model-picker-plus:favorites';
     const MAX_RECENTS = 8;
@@ -3186,6 +3186,16 @@ window.__ModuleLoader__.load({
         .map(item => item.row);
     }
 
+    /**
+     * 分组视图内按用量排序模型：把裸 model 数组包成 sortRowsByUsage 需要的
+     * { group, model } 行，排完再取回 model。无维度时原样返回（不重排、不抖动）。
+     */
+    function sortModelsByUsage(models, group, usageIndex, dimension) {
+      if (!USAGE_SORTS.includes(dimension)) return models;
+      const rows = (Array.isArray(models) ? models : []).map(model => ({ group, model }));
+      return sortRowsByUsage(rows, usageIndex, dimension).map(row => row.model);
+    }
+
     /** 行尾的用量摘要（有记录才显示；只调用过 1 次且无 token 时不显示）。 */
     function usageBadge(usageIndex, group, model, t) {
       const rec = usageForRow(usageIndex, group, model);
@@ -4140,7 +4150,7 @@ window.__ModuleLoader__.load({
       );
     });
 
-    function ModelPickerPlus({ locked, available, directory, load, select, quickCurrent, sessionReplyState, readReplyState, readUsageSnapshot, renderSlot, resolveText, useProjection, useSession, useSessions, sessionId, readOptionEntries, subscribeOptions, bindLocale }) {
+    function ModelPickerPlus({ locked, available, directory, load, select, quickCurrent, sessionReplyState, readReplyState, readUsageSnapshot, renderSlot, resolveText, useProjection, useSession, useSessions, sessionId, readOptionEntries, subscribeOptions, bindLocale, readPaneEntries }) {
       // 官方注入的 renderSlot / resolveText 存进模块级变量：
       // 行组件在很深的子树上，一层层传 props 只会多出徒增遗漏的接缝。
       setOfficialSlotApi({ renderSlot, resolveText });
@@ -4349,9 +4359,14 @@ window.__ModuleLoader__.load({
       const filteredGroups = useMemo(() => filterGroups(groups, query)
         .map(group => ({
           ...group,
-          models: group.models.filter(model => matchesCapability(group, model, capabilityMode)),
+          // 用量排序此前只作用于最近/收藏，全部模型与厂家视图点了没反应。
+          // 这里把排序接进每个分组的模型列表，四个视图行为一致。
+          models: sortModelsByUsage(
+            group.models.filter(model => matchesCapability(group, model, capabilityMode)),
+            group, usageIndex, usageSort,
+          ),
         }))
-        .filter(group => group.models.length > 0), [groups, query, capabilityMode]);
+        .filter(group => group.models.length > 0), [groups, query, capabilityMode, usageIndex, usageSort]);
       const filteredFailures = useMemo(() => {
         if (!queryText) return failures;
         const needle = normalize(queryText);
@@ -4362,10 +4377,11 @@ window.__ModuleLoader__.load({
       // 厂家 tab 的平铺行：只含选中厂家，经能力过滤。
       const providerRows = useMemo(() => {
         if (!providerGroup || effectiveViewMode !== viewMode) return [];
-        return providerGroup.models
+        const rows = providerGroup.models
           .filter(model => matchesCapability(providerGroup, model, capabilityMode))
           .map(model => ({ group: providerGroup, model }));
-      }, [providerGroup, effectiveViewMode, viewMode, capabilityMode]);
+        return sortRowsByUsage(rows, usageIndex, usageSort);
+      }, [providerGroup, effectiveViewMode, viewMode, capabilityMode, usageIndex, usageSort]);
       // 收藏集合：O(1) 判断 + 稳定引用，配合 memo 行组件减少列表重渲染。
       const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
       // 最近使用/收藏同样过能力筛选（此前只滤了全部模型/厂家/搜索）。
@@ -4589,6 +4605,8 @@ window.__ModuleLoader__.load({
       // 新增 useState 放在所有既有 useState 之后（索引 21），绝不插到中间打乱
       // 测试按下标引用的 effortOpen(18)/effortPos(20)/vendorExpanded(12)。
       const [, setOptionTick] = useState(0);
+      // 团队设置弹层：官方 options 条目的 openPane 回调打开（索引 22，追加在末尾不打乱旧下标）。
+      const [teamPane, setTeamPane] = useState(null);
       useEffect(() => {
         if (typeof subscribeOptions !== 'function') return undefined;
         return subscribeOptions(() => setOptionTick(x => x + 1));
@@ -4599,18 +4617,21 @@ window.__ModuleLoader__.load({
       const optionCells = Array.isArray(optionEntries) ? optionEntries.map((entry, i) => {
         const Cell = entry?.component;
         if (typeof Cell !== 'function' && typeof Cell !== 'object') return null;
+        // 注册表里的条目是 { options, component }：key/id/locale/inject 都在 options 上。
+        // 兼容测试桩的扁平形状（{ id, component, inject }）。
+        const entryOptions = entry && entry.options ? entry.options : (entry || {});
         let injected = {};
-        if (typeof entry.inject === 'function') {
-          try { injected = entry.inject(sessionId) || {}; } catch { injected = {}; }
+        if (typeof entryOptions.inject === 'function') {
+          try { injected = entryOptions.inject(sessionId) || {}; } catch { injected = {}; }
         }
         const cellT = typeof bindLocale === 'function'
-          ? bindLocale(entry.locale || 'agent-team')
+          ? bindLocale(entryOptions.locale || 'agent-team')
           : (key) => key;
         // owner props 对齐官方 ModelSelect.tsx:505-512：locked / dismiss /
         // reportFailure；标准 hooks（useProjection 等）由宿主注入给我们，再透传
         // 给条目组件（TeamModeToggle 依赖它们读 agentTeam/modelSelection 投影）。
         return React.createElement(Cell, {
-          key: entry.id || `option-${i}`,
+          key: entryOptions.id || `option-${i}`,
           useProjection, useSession, useSessions, sessionId,
           ...injected,
           t: cellT,
@@ -4619,6 +4640,7 @@ window.__ModuleLoader__.load({
           // 不能接 closeMenu——否则关团队模式会把本模型面板一起关掉。确认框是
           // portal 到 body 的独立 Modal，层级高于面板，面板留着不挡它。
           dismiss: () => {},
+          openPane: (pane) => setTeamPane(pane),
           reportFailure: (message) => setActionError(String(message)),
         });
       }).filter(Boolean) : [];
@@ -5032,7 +5054,7 @@ window.__ModuleLoader__.load({
             )
             : null,
 
-          React.createElement('div', { style: { gridColumn: '2', gridRow: '3', minHeight: 0, overflowY: 'auto', padding: '10px 8px' } },
+          React.createElement('div', { style: { gridColumn: '2', gridRow: '3', minHeight: 0, overflowY: 'auto', padding: '0 8px 10px' } },
             state.status === 'error'
               ? React.createElement('div', { style: { padding: '14px', color: colors.danger, fontSize: '13px' } },
                 fill(t('loadFailed'), { message: state.error ?? 'unknown' }),
@@ -5047,50 +5069,68 @@ window.__ModuleLoader__.load({
                 fill(t('selectFailed'), { message: actionError }),
               )
               : null,
-            // 能力筛选放在 tab 内容区里：只作用于下方列表，推荐页不显示
-            // （任务胶囊本身就是筛选）。选项按当前视图的模型能力动态生成，
-            // 只剩「全部」时整行隐藏。
-            (effectiveViewMode !== 'recommend' || queryText !== '') && capChipDefs.length > 1
-              ? React.createElement('div', { style: { display: 'flex', gap: '6px', margin: '0 2px 8px', flexWrap: 'wrap' } },
-                capChipDefs.map(([mode, icon, label]) => React.createElement('button', {
-                  key: mode,
-                  type: 'button',
-                  onClick: () => setCapabilityMode(mode),
-                  'aria-pressed': capabilityMode === mode,
-                  style: {
-                    display: 'inline-flex', alignItems: 'center', gap: '5px',
-                    padding: '3px 10px', borderRadius: '999px', fontSize: '11px', cursor: 'pointer',
-                    border: `1px solid ${capabilityMode === mode ? colors.accent : colors.border}`,
-                    background: capabilityMode === mode ? colors.accent : 'transparent',
-                    color: capabilityMode === mode ? colors.accentFg : colors.muted,
-                  },
-                }, React.createElement(CapIcon, { name: icon }), label)),
-              )
-              : null,
-            // 用量排序：把「按调用次数 / 按 token 量 / 按耗时」放在同一行右侧。
-            // 没有账本数据时整组隐藏——排不出任何差异，点了等于没反应。
-            usageIndex
+            // 能力胶囊 + 用量排序：钉在滚动区顶部（position:sticky），
+            // 滚动下面的模型列表时这两行筛选/排序工具条不再跟着滚走。
+            // 两行仍各自按原条件渲染：能力行只作用于下方列表（推荐页用任务
+            // 胶囊本身筛选），用量排序无账本数据时不显示。两行都不显示时不留空层。
+            ((capVisible, sortVisible) => capVisible || sortVisible
               ? React.createElement('div', {
-                style: { display: 'flex', gap: '6px', margin: '0 2px 8px', flexWrap: 'wrap', alignItems: 'center' },
-                'data-usage-sort': 'true',
+                'data-toolbar-sticky': 'true',
+                style: {
+                  position: 'sticky', top: 0, zIndex: 2,
+                  // 铺满滚动区左右 padding（8px）/顶部（原 10px 已移到内容块自身），
+                  // 否则滚动内容会从两侧与上方缝隙透出来，出现半截残影。
+                  margin: '0 -8px', padding: '8px 8px 5px',
+                  background: colors.panel2, borderBottom: `1px solid ${colors.border}`,
+                },
               },
-                React.createElement('span', { style: { fontSize: '10.5px', color: colors.muted, marginRight: '2px' } }, t('usageSortLabel')),
-                [[null, t('usageSortOff')], ...USAGE_SORTS.map((dim) => [dim, t(
-                  dim === 'usageCalls' ? 'usageSortCalls' : dim === 'usageTokens' ? 'usageSortTokens' : 'usageSortTime',
-                )])].map(([dim, label]) => React.createElement('button', {
-                  key: dim ?? 'off',
-                  type: 'button',
-                  'aria-pressed': usageSort === dim,
-                  onClick: () => setUsageSort(dim),
-                  style: {
-                    display: 'inline-flex', alignItems: 'center',
-                    padding: '3px 10px', borderRadius: '999px', fontSize: '11px', cursor: 'pointer',
-                    border: `1px solid ${usageSort === dim ? colors.accent : colors.border}`,
-                    background: usageSort === dim ? colors.accent : 'transparent',
-                    color: usageSort === dim ? colors.accentFg : colors.muted,
+                // 能力筛选：只作用于下方列表，推荐页不显示（任务胶囊即筛选）。
+                capVisible
+                  ? React.createElement('div', { style: { display: 'flex', gap: '6px', margin: '0 2px 8px', flexWrap: 'wrap' } },
+                    capChipDefs.map(([mode, icon, label]) => React.createElement('button', {
+                      key: mode,
+                      type: 'button',
+                      onClick: () => setCapabilityMode(mode),
+                      'aria-pressed': capabilityMode === mode,
+                      style: {
+                        display: 'inline-flex', alignItems: 'center', gap: '5px',
+                        padding: '3px 10px', borderRadius: '999px', fontSize: '11px', cursor: 'pointer',
+                        border: `1px solid ${capabilityMode === mode ? colors.accent : colors.border}`,
+                        background: capabilityMode === mode ? colors.accent : 'transparent',
+                        color: capabilityMode === mode ? colors.accentFg : colors.muted,
+                      },
+                    }, React.createElement(CapIcon, { name: icon }), label)),
+                  )
+                  : null,
+                // 用量排序：把「按调用次数 / 按 token 量 / 按耗时」放在同一行。
+                // 没有账本数据时整组隐藏——排不出任何差异，点了等于没反应。
+                sortVisible
+                  ? React.createElement('div', {
+                    style: { display: 'flex', gap: '6px', margin: '0 2px 8px', flexWrap: 'wrap', alignItems: 'center' },
+                    'data-usage-sort': 'true',
                   },
-                }, label)))
-              : null,
+                    React.createElement('span', { style: { fontSize: '10.5px', color: colors.muted, marginRight: '2px' } }, t('usageSortLabel')),
+                    [[null, t('usageSortOff')], ...USAGE_SORTS.map((dim) => [dim, t(
+                      dim === 'usageCalls' ? 'usageSortCalls' : dim === 'usageTokens' ? 'usageSortTokens' : 'usageSortTime',
+                    )])].map(([dim, label]) => React.createElement('button', {
+                      key: dim ?? 'off',
+                      type: 'button',
+                      'aria-pressed': usageSort === dim,
+                      onClick: () => setUsageSort(dim),
+                      style: {
+                        display: 'inline-flex', alignItems: 'center',
+                        padding: '3px 10px', borderRadius: '999px', fontSize: '11px', cursor: 'pointer',
+                        border: `1px solid ${usageSort === dim ? colors.accent : colors.border}`,
+                        background: usageSort === dim ? colors.accent : 'transparent',
+                        color: usageSort === dim ? colors.accentFg : colors.muted,
+                      },
+                    }, label)))
+                  : null,
+              )
+              : null)(
+              (effectiveViewMode !== 'recommend' || queryText !== '') && capChipDefs.length > 1,
+              !!usageIndex,
+            ),
             groups.length === 0 && state.status === 'loading'
               ? slowLoad
                 ? React.createElement('div', { style: { margin: '6px 4px', padding: '14px', borderRadius: '10px', border: `1px solid ${colors.border}`, background: 'rgba(245,165,36,.05)' } },
@@ -5336,10 +5376,75 @@ window.__ModuleLoader__.load({
           document.body,
         ) : null;
 
+      // 官方 TeamModeToggle 的 onClick 调 openPane({ key, title })；此前我们没接
+      // openPane，也没托管子槽，点击就成了空操作。这里按 key 找到 pane 条目，
+      // 用官方注入的 selectTeamMode/requestDisableConfirmation 渲染到独立弹层。
+      // 读取 pane 条目失败不能拖垮整个面板：读不到就当作没有，界面给出可见提示。
+      let teamPaneEntries = [];
+      if (teamPane && typeof readPaneEntries === 'function') {
+        try { teamPaneEntries = readPaneEntries() || []; } catch { teamPaneEntries = []; }
+      }
+      const teamPaneOptions = (entry) => entry && entry.options ? entry.options : (entry || {});
+      const paneEntry = teamPane ? teamPaneEntries.find(entry => {
+        const options = teamPaneOptions(entry);
+        return options.key === teamPane.key || options.id === teamPane.key || options.name === teamPane.key;
+      }) : null;
+      const PaneCell = paneEntry ? paneEntry.component : null;
+      let paneInjected = {};
+      if (PaneCell && typeof teamPaneOptions(paneEntry).inject === 'function') {
+        try { paneInjected = teamPaneOptions(paneEntry).inject(sessionId) || {}; } catch { paneInjected = {}; }
+      }
+      const paneT = PaneCell && typeof bindLocale === 'function'
+        ? bindLocale(teamPaneOptions(paneEntry).locale || 'agent-team')
+        : (key) => key;
+      const teamPaneModal = teamPane ? ReactDOM.createPortal(
+        React.createElement('div', {
+          'data-team-pane': teamPane.key,
+          role: 'presentation',
+          onMouseDown: (event) => { if (event.target === event.currentTarget) setTeamPane(null); },
+          onKeyDown: (event) => { if (event.key === 'Escape') setTeamPane(null); },
+          style: {
+            position: 'fixed', inset: 0, zIndex: 900,
+            background: 'rgba(0,0,0,.35)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          },
+        },
+          React.createElement('div', {
+            role: 'dialog', 'aria-modal': true, 'aria-label': teamPane.title || '',
+            style: {
+              width: 'min(380px, calc(100vw - 32px))',
+              background: colors.panel, border: `1px solid ${colors.border}`, borderRadius: '12px',
+              padding: '14px', boxShadow: '0 20px 60px rgba(0,0,0,.5)',
+            },
+          },
+            React.createElement('div', {
+              style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px' },
+            },
+              React.createElement('span', { style: { fontWeight: 600 } }, teamPane.title || ''),
+              React.createElement('button', {
+                type: 'button', 'aria-label': 'close',
+                onClick: () => setTeamPane(null),
+                style: { background: 'transparent', border: 'none', color: colors.muted, cursor: 'pointer', fontSize: '14px', padding: '2px 6px', borderRadius: '6px' },
+              }, '✕'),
+            ),
+            PaneCell ? React.createElement(PaneCell, {
+              useProjection, useSession, useSessions, sessionId,
+              ...paneInjected,
+              t: paneT,
+              locked: !!locked,
+              dismiss: () => setTeamPane(null),
+              reportFailure: (message) => setActionError(String(message)),
+            }) : React.createElement('div', {
+              style: { color: colors.muted, fontSize: '12px', lineHeight: 1.6 },
+            }, '未找到面板条目 ' + (teamPane.key || '') + '（pane entries: ' + (typeof readPaneEntries === 'function' ? teamPaneEntries.length : 'no reader') + (teamPaneEntries.length ? ': ' + teamPaneEntries.map(e => { const o = teamPaneOptions(e); return o.key || o.id || o.name || '?'; }).join(', ') : '') + '）'),
+          ),
+        ),
+        document.body,
+      ) : null;
       return React.createElement('div', {
         ref: rootRef,
         style: { minWidth: 0, position: 'relative' },
-      }, trigger, menu, effortPanel);
+      }, trigger, menu, effortPanel, teamPaneModal);
     }
 
     const name = 'model-picker-plus-client';
@@ -5595,6 +5700,12 @@ window.__ModuleLoader__.load({
               const readOptionEntries = () => {
                 if (!slots || typeof slots.entries !== 'function') return [];
                 try { return slots.entries('conversation.input.model.options') || []; }
+                catch { return []; }
+              };
+              // 官方 conversation.input.model.pane 子槽：团队开关等条目点开后的设置面板。
+              const readPaneEntries = () => {
+                if (!slots || typeof slots.entries !== 'function') return [];
+                try { return slots.entries('conversation.input.model.pane') || []; }
                 catch { return []; }
               };
               const subscribeOptions = (fn) => {
@@ -5918,7 +6029,7 @@ window.__ModuleLoader__.load({
                 // 自动渲染所有条目（团队开关及以后官方再加的任何附加项）。
                 // useProjection/useSession/useSessions/sessionId 是宿主按标准
                 // props 自动注入的，不在这里透传，以免 undefined 覆盖真实 hook。
-                readOptionEntries, subscribeOptions, bindLocale,
+                readOptionEntries, subscribeOptions, bindLocale, readPaneEntries,
               };
             },
           },
@@ -6756,6 +6867,7 @@ window.__ModuleLoader__.load({
       formatDuration,
       usageForRow,
       sortRowsByUsage,
+      sortModelsByUsage,
       usageBadge,
       totalTokensOf,
       summarizeUsage,
