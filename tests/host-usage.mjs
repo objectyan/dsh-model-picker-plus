@@ -372,14 +372,14 @@ console.log('\n== apply：订阅与降级 ==');
       Array.isArray(injectDeps) && injectDeps.includes('connection'), JSON.stringify(injectDeps));
 
     // 依赖就绪后回调：此时应真正注册到精确 Fetch 路由。
-    let latePath = null;
+    const latePaths = [];
     if (typeof injectCallback === 'function') {
       injectCallback({
-        connection: { fetch: { register: (spec) => { latePath = spec.path; return () => {}; } } },
+        connection: { fetch: { register: (spec) => { latePaths.push(spec.path); return () => {}; } } },
       });
     }
     check('依赖就绪后注册到精确 Fetch 路由',
-      latePath === `/api/${RPC_NAMESPACE}/snapshot`, String(latePath));
+      latePaths.includes(`/api/${RPC_NAMESPACE}/snapshot`) && latePaths.includes(`/api/${RPC_NAMESPACE}/update`), JSON.stringify(latePaths));
 
     // 账本目录不可写也不能抛：采集是旁路功能，不能拖垮插件加载。
     let badDirThrew = null;

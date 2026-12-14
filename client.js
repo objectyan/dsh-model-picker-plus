@@ -2143,7 +2143,7 @@ window.__ModuleLoader__.load({
     const memo = React.memo ?? (component => component);
 
     const NS = 'model-picker-plus';
-    const VERSION = '0.7.4';
+    const VERSION = '0.7.5';
     const RECENTS_KEY = 'dsh-model-picker-plus:recents';
     const FAVORITES_KEY = 'dsh-model-picker-plus:favorites';
     const MAX_RECENTS = 8;
@@ -2277,6 +2277,17 @@ window.__ModuleLoader__.load({
         teamCancel: '取消',
         teamConfirm: '确认停用',
         teamFailed: '无法确认智能体团队协作设置已保存，请重试：{message}',
+        selectTimeout: '切换模型超时，请重试',
+        teamTimeout: '智能体团队协作接口超时，请重试',
+        teamUnavailable: '当前宿主未提供智能体团队协作接口',
+        boundaryFailed: '模型选择器渲染出错，已隔离；可重试。',
+        retry: '重试',
+        checkUpdates: '检查更新',
+        checkingUpdates: '检查中…',
+        updateAvailable: '有新版本',
+        upToDate: '已是最新',
+        updateUnknown: '无法确认',
+        updateCached: '缓存结果',
         favorites: '收藏',
         addFavorite: '添加收藏',
         removeFavorite: '取消收藏',
@@ -2441,6 +2452,17 @@ window.__ModuleLoader__.load({
         teamCancel: 'Cancel',
         teamConfirm: 'Disable',
         teamFailed: 'Could not confirm the agent teamwork setting was saved. Try again: {message}',
+        selectTimeout: 'Switching models timed out. Try again.',
+        teamTimeout: 'Agent team settings timed out. Try again.',
+        teamUnavailable: 'This host does not expose the agent team settings',
+        boundaryFailed: 'The model picker failed to render and was isolated. You can retry.',
+        retry: 'Retry',
+        checkUpdates: 'Check for updates',
+        checkingUpdates: 'Checking…',
+        updateAvailable: 'Update available',
+        upToDate: 'Up to date',
+        updateUnknown: 'Could not confirm',
+        updateCached: 'Cached result',
         favorites: 'Favorites',
         addFavorite: 'Add favorite',
         removeFavorite: 'Remove favorite',
@@ -3150,6 +3172,51 @@ window.__ModuleLoader__.load({
         throw new Error('Invalid usage response');
       }
       return value;
+    }
+
+    const UPDATE_RPC_METHOD = 'model-picker-plus-usage/update';
+
+    async function requestUpdate(rpc, manual = true, signal) {
+      if (!rpc || typeof rpc.call !== 'function') throw new Error('Update RPC connection unavailable');
+      const result = await rpc.call('/api', UPDATE_RPC_METHOD, { manual }, signal);
+      if (!result?.ok) throw new Error(result?.error?.message ?? 'Update RPC failed');
+      const value = result.value;
+      if (!value || typeof value !== 'object' || !('hasUpdate' in value)) throw new Error('Invalid update response');
+      return value;
+    }
+
+    // 一次挂起的 select RPC 会让目录状态永远停在 selecting；
+    // 超过阈值后必须放行重试，否则界面会永久点不动。
+    const SELECT_STALE_MS = 10000;
+    const SELECT_TIMEOUT_MS = 15000;
+
+    // 给宿主回调加超时：挂起的 RPC 会让组件的 pending 状态永远不落。
+    function withTimeout(fn, ms, onTimeout) {
+      return (...args) => new Promise((resolve) => {
+        let timer = null;
+        Promise.resolve().then(() => fn(...args))
+          .then(resolve, (error) => resolve(String(error?.message ?? error)))
+          .finally(() => { if (timer !== null) clearTimeout(timer); });
+        timer = setTimeout(() => resolve(onTimeout()), ms);
+      });
+    }
+
+    function shouldIgnoreSelect({ disabled, status, lastAttemptAt, now }) {
+      if (disabled) return 'disabled';
+      const stale = now - (lastAttemptAt ?? 0) > SELECT_STALE_MS;
+      if (status === 'selecting' && !stale) return 'busy';
+      return null;
+    }
+
+    // 三态标签：unknown 绝不能被渲染成「已是最新」。
+    function updateLabel(state, t) {
+      if (!state || state.status === 'idle') return t('checkUpdates');
+      if (state.status === 'checking') return t('checkingUpdates');
+      if (state.status !== 'done') return t('updateUnknown');
+      const value = state.value ?? {};
+      if (value.hasUpdate === true) return `${t('updateAvailable')} ${value.latestTag ?? ''}`.trim();
+      if (value.hasUpdate === false) return t('upToDate');
+      return t('updateUnknown');
     }
 
     // 用量排序维度：调用次数 / 总 token / 总耗时。
@@ -4150,7 +4217,48 @@ window.__ModuleLoader__.load({
       );
     });
 
-    function ModelPickerPlus({ locked, available, directory, load, select, quickCurrent, sessionReplyState, readReplyState, readUsageSnapshot, renderSlot, resolveText, useProjection, useSession, useSessions, sessionId, readOptionEntries, subscribeOptions, bindLocale, readPaneEntries }) {
+    // 渲染隔离：面板里任何一次渲染抛错都不该拖垮整个会话界面。
+    // React 的错误边界只能是 class；fallback 只保留「说明 + 重试」，
+    // 不假装还能选模型。
+    class ModelPickerBoundary extends React.Component {
+      constructor(props) {
+        super(props);
+        this.state = { error: null };
+      }
+
+      static getDerivedStateFromError(error) {
+        return { error };
+      }
+
+      componentDidCatch(error) {
+        try {
+          console.error('[model-picker-plus] render failed', error);
+        } catch {
+          // 日志本身失败不能反过来影响界面。
+        }
+      }
+
+      render() {
+        if (!this.state.error) {
+          // 单子节点时与 React 的 children 语义一致：返回元素本身而不是单元素数组。
+          const children = this.props.children;
+          return Array.isArray(children) && children.length === 1 ? children[0] : children;
+        }
+        const t = typeof this.props.t === 'function' ? this.props.t : (key) => key;
+        return React.createElement('div', {
+          style: { padding: '6px 8px', borderRadius: '8px', border: '1px solid rgba(255, 170, 0, 0.45)', fontSize: '12px', lineHeight: 1.6, display: 'flex', gap: '8px', alignItems: 'center' },
+        },
+          React.createElement('span', { style: { minWidth: 0, flex: 1 } }, t('boundaryFailed')),
+          React.createElement('button', {
+            type: 'button',
+            onClick: () => this.setState({ error: null }),
+            style: { flexShrink: 0, cursor: 'pointer', padding: '2px 8px', borderRadius: '6px', border: '1px solid currentColor', background: 'transparent', color: 'inherit', fontSize: '12px' },
+          }, t('retry')),
+        );
+      }
+    }
+
+    function ModelPickerPlus({ locked, available, directory, load, select, quickCurrent, sessionReplyState, readReplyState, readUsageSnapshot, renderSlot, resolveText, useProjection, useSession, useSessions, sessionId, readOptionEntries, subscribeOptions, bindLocale, readPaneEntries, readUpdate }) {
       // 官方注入的 renderSlot / resolveText 存进模块级变量：
       // 行组件在很深的子树上，一层层传 props 只会多出徒增遗漏的接缝。
       setOfficialSlotApi({ renderSlot, resolveText });
@@ -4432,7 +4540,7 @@ window.__ModuleLoader__.load({
           : providerId ? failures.filter(failure => failure.provider === providerId) : [];
       const effectiveCurrent = current ?? quickCurrent ?? null;
       const recommendationRows = useMemo(() => recommendedRows(groups, effectiveCurrent, recents, taskMode, modelIndex), [groups, effectiveCurrent, recents, taskMode, modelIndex]);
-      const busy = state.status === 'selecting' || state.status === 'loading';
+      const busy = state.status === 'selecting';
       const disabled = locked === true || available === false || !directory;
 
       const closeMenu = useCallback(() => {
@@ -4543,14 +4651,28 @@ window.__ModuleLoader__.load({
       }, []);
 
       const choose = useCallback(async (selection) => {
-        // 只在真正「切换中」时拦截重复点击。离线（loading）状态下点击必须
-        // 放行：select() 会先重试绑定，服务已恢复的话立刻就能选上。
-        if (disabled || state.status === 'selecting') return;
+        // 只在真正「切换中」时拦截重复点击；被拦下时必须给出可见理由，
+        // 静默返回正是「怎么点都没反应」的来源。离线（loading）状态放行：
+        // select() 会先重试绑定，服务已恢复的话立刻就能选上。
+        const ignore = shouldIgnoreSelect({ disabled, status: state.status, lastAttemptAt: selectAttemptAt.current, now: Date.now() });
+        if (ignore === 'disabled') {
+          setActionError(t(available === false ? 'subagentLocked' : 'selectNotReady'));
+          return;
+        }
+        if (ignore === 'busy') return;
+        selectAttemptAt.current = Date.now();
         setActionError(null);
         mark('select attempt', selection);
         try {
           const selectStarted = performance.now();
-          const ok = await select(selection);
+          const selectTimedOut = Symbol('select-timeout');
+          let selectTimer = null;
+          const outcome = await Promise.race([
+            select(selection),
+            new Promise((resolve) => { selectTimer = setTimeout(() => resolve(selectTimedOut), SELECT_TIMEOUT_MS); }),
+          ]).finally(() => { if (selectTimer !== null) clearTimeout(selectTimer); });
+          if (outcome === selectTimedOut) throw new Error(t('selectTimeout'));
+          const ok = outcome;
           // `false` 现在只有一种含义：该会话不允许切换模型（寻址子代理会话）。
           // 绑定失败不再走这里——它已经抛出带真实原因的异常，由下面的 catch
           // 原样上报，而不是被压成一句笼统的「请稍后重试」。
@@ -4607,6 +4729,28 @@ window.__ModuleLoader__.load({
       const [, setOptionTick] = useState(0);
       // 团队设置弹层：官方 options 条目的 openPane 回调打开（索引 22，追加在末尾不打乱旧下标）。
       const [teamPane, setTeamPane] = useState(null);
+      const [updateState, setUpdateState] = useState({ status: 'idle' });
+      const selectAttemptAt = useRef(0);
+      const checkUpdates = () => {
+        if (updateState.status === 'checking') return;
+        if (typeof readUpdate !== 'function') { setUpdateState({ status: 'unknown', reason: 'rpc-unavailable' }); return; }
+        setUpdateState({ status: 'checking' });
+        try {
+          Promise.resolve(readUpdate(true)).then(
+            value => setUpdateState({ status: 'done', value }),
+            error => setUpdateState({ status: 'unknown', reason: String(error?.message ?? error) }),
+          );
+        } catch (error) {
+          setUpdateState({ status: 'unknown', reason: String(error?.message ?? error) });
+        }
+      };
+      const updateValue = updateState.status === 'done' ? updateState.value ?? {} : {};
+      const updateColor = updateValue.hasUpdate === true ? '#e0a030' : colors.muted;
+      const updateTitle = updateState.status === 'done'
+        ? [updateValue.cached ? t('updateCached') : '', updateValue.source === 'api' ? 'GitHub API' : updateValue.source === 'redirect' ? 'releases' : '',
+          updateValue.checkedAt ? new Date(updateValue.checkedAt).toLocaleTimeString() : ''].filter(Boolean).join(' · ')
+        : t('checkUpdates');
+
       useEffect(() => {
         if (typeof subscribeOptions !== 'function') return undefined;
         return subscribeOptions(() => setOptionTick(x => x + 1));
@@ -4614,18 +4758,44 @@ window.__ModuleLoader__.load({
       const optionEntries = typeof readOptionEntries === 'function'
         ? readOptionEntries(sessionId)
         : [];
-      const optionCells = Array.isArray(optionEntries) ? optionEntries.map((entry, i) => {
+      // 条目形状（slots 服务源码）：{ component, options: { key, id, order, label, priority },
+      // select, inject, children, store, locale, registrant, module }。
+      // inject/locale/children 在条目本身，不在 options 上；两边都读，兼容测试桩。
+      const entryField = (entry, name) => {
+        if (entry && entry[name] !== undefined) return entry[name];
+        return entry && entry.options ? entry.options[name] : undefined;
+      };
+      // 官方做法：子插槽交给渲染器，条目自己的 inject/locale 由它负责。
+      // 我们只提供 owner props 与 openPane；拿不到渲染器时退回手动渲染。
+      let optionCells = [];
+      if (typeof renderSlot === 'function') {
+        try {
+          const renderedOptions = renderSlot('conversation.input.model.options', {
+            useProjection, useSession, useSessions, sessionId,
+            locked: !!locked,
+            dismiss: () => {},
+            openPane: (pane) => setTeamPane(pane),
+            reportFailure: (message) => setActionError(String(message)),
+          });
+          optionCells = (Array.isArray(renderedOptions) ? renderedOptions : [renderedOptions]).filter(Boolean);
+        } catch (error) {
+          mark('options renderSlot failed', { error: String(error?.message ?? error) });
+        }
+      }
+      if (optionCells.length === 0 && Array.isArray(optionEntries)) {
+        optionCells = optionEntries.map((entry, i) => {
         const Cell = entry?.component;
         if (typeof Cell !== 'function' && typeof Cell !== 'object') return null;
         // 注册表里的条目是 { options, component }：key/id/locale/inject 都在 options 上。
         // 兼容测试桩的扁平形状（{ id, component, inject }）。
         const entryOptions = entry && entry.options ? entry.options : (entry || {});
         let injected = {};
-        if (typeof entryOptions.inject === 'function') {
-          try { injected = entryOptions.inject(sessionId) || {}; } catch { injected = {}; }
+        const cellInject = entryField(entry, 'inject');
+        if (typeof cellInject === 'function') {
+          try { injected = cellInject(sessionId) || {}; } catch { injected = {}; }
         }
         const cellT = typeof bindLocale === 'function'
-          ? bindLocale(entryOptions.locale || 'agent-team')
+          ? bindLocale(entryField(entry, 'locale') || 'agent-team')
           : (key) => key;
         // owner props 对齐官方 ModelSelect.tsx:505-512：locked / dismiss /
         // reportFailure；标准 hooks（useProjection 等）由宿主注入给我们，再透传
@@ -4643,7 +4813,8 @@ window.__ModuleLoader__.load({
           openPane: (pane) => setTeamPane(pane),
           reportFailure: (message) => setActionError(String(message)),
         });
-      }).filter(Boolean) : [];
+      }).filter(Boolean);
+      }
 
       // 档位面板走 Portal 渲染到 body：触发条自身带 overflow:hidden，
       // 输入栏祖先也可能裁切，绝对定位子元素会被直接剪掉（点了没反应）。
@@ -4850,6 +5021,13 @@ window.__ModuleLoader__.load({
             React.createElement('div', { style: { fontSize: '14px', fontWeight: 700, whiteSpace: 'nowrap' } },
               t('title'),
               React.createElement('span', { style: { marginLeft: '6px', fontSize: '10px', color: colors.muted, fontWeight: 500 } }, `v${VERSION}`),
+              React.createElement('button', {
+                type: 'button',
+                onClick: checkUpdates,
+                title: updateTitle,
+                'aria-label': t('checkUpdates'),
+                style: { marginLeft: '6px', padding: 0, border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '10px', fontWeight: 500, color: updateColor },
+              }, updateLabel(updateState, t)),
             ),
             React.createElement('input', {
               autoFocus: true,
@@ -5323,6 +5501,10 @@ window.__ModuleLoader__.load({
             React.createElement('span', null, t('keyboardNavigate')),
             React.createElement('span', null, t('keyboardUse')),
             React.createElement('span', null, t('keyboardClose')),
+            actionError ? React.createElement('div', {
+              role: 'alert',
+              style: { marginTop: '8px', color: colors.muted, fontSize: '12px', lineHeight: 1.5 },
+            }, actionError) : null,
           ),
         ),
         document.body,
@@ -5391,12 +5573,55 @@ window.__ModuleLoader__.load({
       }) : null;
       const PaneCell = paneEntry ? paneEntry.component : null;
       let paneInjected = {};
-      if (PaneCell && typeof teamPaneOptions(paneEntry).inject === 'function') {
-        try { paneInjected = teamPaneOptions(paneEntry).inject(sessionId) || {}; } catch { paneInjected = {}; }
+      let paneInjectError = null;
+      const paneInject = PaneCell ? entryField(paneEntry, 'inject') : undefined;
+      if (PaneCell && typeof paneInject === 'function') {
+        try { paneInjected = paneInject(sessionId) || {}; } catch (error) { paneInjected = {}; paneInjectError = String(error?.message ?? error); }
       }
+      mark('team pane inject', {
+        hasInject: typeof paneInject, keys: Object.keys(paneInjected || {}),
+        error: paneInjectError, sessionId: typeof sessionId,
+      });
+      // 注入的接口可能缺失或挂起：缺失时给可读的失败，而不是点击后抛异常；
+      // 挂起时超时落定，避免 Switch 的 pending 永远卡住。
+      const paneBase = paneInjected ?? {};
+      const paneInjectedSafe = {
+        ...paneBase,
+        selectTeamMode: typeof paneBase.selectTeamMode === 'function'
+          ? withTimeout(paneBase.selectTeamMode, 15000, () => t('teamTimeout'))
+          : async () => t('teamUnavailable'),
+        requestDisableConfirmation: typeof paneBase.requestDisableConfirmation === 'function'
+          ? paneBase.requestDisableConfirmation
+          : () => {},
+      };
+      // 记录面板向宿主投影要了什么、拿到了什么：开关被禁用时这是唯一线索。
+      const tracedUseProjection = typeof useProjection === 'function'
+        ? (projectionName) => {
+          const value = useProjection(projectionName);
+          mark('pane projection', { name: projectionName, defined: value !== undefined });
+          return value;
+        }
+        : useProjection;
       const paneT = PaneCell && typeof bindLocale === 'function'
-        ? bindLocale(teamPaneOptions(paneEntry).locale || 'agent-team')
+        ? bindLocale(entryField(paneEntry, 'locale') || 'agent-team')
         : (key) => key;
+      // 官方做法：把面板插槽交给渲染器，按 entryKey 选中条目；inject 由渲染器执行，
+      // 而不是我们手动读条目、手动调用 inject（实测那条路拿到的注入是空的）。
+      const paneControls = {
+        useProjection: tracedUseProjection, useSession, useSessions, sessionId,
+        t: paneT, locked: !!locked,
+        dismiss: () => setTeamPane(null),
+        reportFailure: (message) => setActionError(String(message)),
+      };
+      let paneRendered = null;
+      if (teamPane && typeof renderSlot === 'function') {
+        try {
+          paneRendered = renderSlot('conversation.input.model.pane', paneControls, { entryKey: teamPane.key });
+          mark('team pane renderSlot', { entryKey: teamPane.key, rendered: paneRendered !== null && paneRendered !== undefined });
+        } catch (error) {
+          mark('team pane renderSlot failed', { error: String(error?.message ?? error) });
+        }
+      }
       const teamPaneModal = teamPane ? ReactDOM.createPortal(
         React.createElement('div', {
           'data-team-pane': teamPane.key,
@@ -5427,9 +5652,9 @@ window.__ModuleLoader__.load({
                 style: { background: 'transparent', border: 'none', color: colors.muted, cursor: 'pointer', fontSize: '14px', padding: '2px 6px', borderRadius: '6px' },
               }, '✕'),
             ),
-            PaneCell ? React.createElement(PaneCell, {
-              useProjection, useSession, useSessions, sessionId,
-              ...paneInjected,
+            paneRendered ? paneRendered : PaneCell ? React.createElement(PaneCell, {
+              useProjection: tracedUseProjection, useSession, useSessions, sessionId,
+              ...paneInjectedSafe,
               t: paneT,
               locked: !!locked,
               dismiss: () => setTeamPane(null),
@@ -5441,10 +5666,11 @@ window.__ModuleLoader__.load({
         ),
         document.body,
       ) : null;
-      return React.createElement('div', {
-        ref: rootRef,
-        style: { minWidth: 0, position: 'relative' },
-      }, trigger, menu, effortPanel, teamPaneModal);
+      return React.createElement(ModelPickerBoundary, { t },
+        React.createElement('div', {
+          ref: rootRef,
+          style: { minWidth: 0, position: 'relative' },
+        }, trigger, menu, effortPanel, teamPaneModal));
     }
 
     const name = 'model-picker-plus-client';
@@ -5934,6 +6160,7 @@ window.__ModuleLoader__.load({
                 return null;
               };
               const readUsageSnapshot = (payload = {}, signal) => requestUsageSnapshot(resolveUsageRpc(), payload, signal);
+              const readUpdate = (manual = true, signal) => requestUpdate(resolveUsageRpc(), manual, signal);
 
               // 设置页用：登录态下取 /api 通道。设置页没有 session 上下文，
               // 所以只走 connection 服务（host 侧同一份 summary，不依赖会话）。
@@ -5972,6 +6199,7 @@ window.__ModuleLoader__.load({
                 // 失败一律 reject/null，界面据此完全不显示用量（优雅降级），
                 // 而不是显示成「用了 0 次」。
                 readUsageSnapshot: readUsageSnapshot,
+                readUpdate: readUpdate,
                 directory: storeProxy,
                 dispose,
                 // 返回 Promise：组件照常 void 掉，测试/调用方可精确等待。
@@ -6806,6 +7034,10 @@ window.__ModuleLoader__.load({
     exports.inject = inject;
     exports.apply = apply;
     exports.__test = {
+      ModelPickerBoundary,
+      updateLabel,
+      shouldIgnoreSelect,
+      SELECT_STALE_MS,
       modelKey,
       resolveDefaultViewMode,
       splitModelKey,

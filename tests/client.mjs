@@ -27,9 +27,22 @@ function makeReact() {
   const setterCalls = [];
   const React = {
     setterCalls,
-    createElement: (type, props, ...children) => typeof type === 'function'
-      ? type({ ...(props ?? {}), children })
-      : ({ type, props: props ?? {}, children }),
+    createElement: (type, props, ...children) => {
+      if (typeof type !== 'function') return { type, props: props ?? {}, children };
+      const fullProps = { ...(props ?? {}), children };
+      if (type.prototype instanceof React.Component) {
+        const instance = new type(fullProps);
+        instance.props = fullProps;
+        instance.state = instance.state ?? {};
+        instance.render();
+        return instance.render();
+      }
+      return type(fullProps);
+    },
+    Component: class Component {
+      constructor(props) { this.props = props ?? {}; this.state = {}; }
+      setState(next) { this.state = typeof next === 'function' ? next(this.state) : { ...this.state, ...next }; }
+    },
     Fragment: Symbol('Fragment'),
     useState: (initial) => {
       const index = stateCall++;
@@ -95,6 +108,37 @@ console.log('== module and helpers ==');
 check('client module loaded', plugin?.name === 'model-picker-plus-client');
 check('requires model directory services', plugin.inject.includes('modelDirectories') && plugin.inject.includes('sessions'));
 check('zh/en dictionaries aligned', Object.keys(plugin.__test.DICT.zh).length === Object.keys(plugin.__test.DICT.en).length);
+// 错误边界：渲染出错时必须隔离成「说明 + 重试」，而不是黑屏。
+{
+  const Boundary = plugin.__test.ModelPickerBoundary;
+  check('the render boundary is exported for tests', typeof Boundary === 'function');
+  const derived = Boundary.getDerivedStateFromError(new Error('boom'));
+  check('the boundary captures the render error', derived?.error?.message === 'boom');
+  const healthy = new Boundary({ children: 'child', t: (key) => key });
+  check('the boundary passes children through when healthy', healthy.render() === 'child');
+  healthy.state = derived;
+  const fallback = healthy.render();
+  check('the boundary fallback offers a retry instead of pretending', JSON.stringify(fallback).includes('retry'));
+}
+// 更新检查的三态标签：unknown 绝不能被渲染成「已是最新」。
+{
+  const t = (key) => key;
+  const label = plugin.__test.updateLabel;
+  check('update label invites a check when idle', label({ status: 'idle' }, t) === 'checkUpdates');
+  check('update label shows the new tag', label({ status: 'done', value: { hasUpdate: true, latestTag: 'v0.7.5' } }, t).includes('v0.7.5'));
+  check('update label states up to date explicitly', label({ status: 'done', value: { hasUpdate: false } }, t) === 'upToDate');
+  check('update label keeps unknown unknown', label({ status: 'done', value: { hasUpdate: null } }, t) === 'updateUnknown');
+  check('update label keeps failures unknown', label({ status: 'unknown', reason: 'offline' }, t) === 'updateUnknown');
+}
+// 选择守卫：不能静默吞点击，也不能被一次挂起的 RPC 永久锁死。
+{
+  const guard = plugin.__test.shouldIgnoreSelect;
+  const staleMs = plugin.__test.SELECT_STALE_MS;
+  check('select guard blocks while a real selection is in flight', guard({ disabled: false, status: 'selecting', lastAttemptAt: 1000, now: 2000 }) === 'busy');
+  check('select guard lets a stale selecting state retry', guard({ disabled: false, status: 'selecting', lastAttemptAt: 1000, now: 1000 + staleMs + 1 }) === null);
+  check('select guard does not block on catalog loading', guard({ disabled: false, status: 'loading', lastAttemptAt: 0, now: 5000 }) === null);
+  check('select guard reports the disabled reason', guard({ disabled: true, status: 'ready', lastAttemptAt: 0, now: 5000 }) === 'disabled');
+}
 
 const groups = [
   {
@@ -293,6 +337,7 @@ console.log('\n== slot replacement registration ==');
 const registrations = [];
 const injectedSlots = [];
 let localeRegistered = null;
+let localeRegistrations = [];
 const store = {
   getSnapshot: () => ({ current, groups, failures: [], status: 'ready', error: null }),
   subscribe: () => () => {},
@@ -311,7 +356,7 @@ const slots = {
 };
 const ctx = {
   get: (name) => name === 'locale'
-    ? { register: (ns, dict) => { localeRegistered = { ns, dict }; }, bind: () => (key) => `[model-picker-plus]${key}` }
+    ? { register: (ns, dict) => { localeRegistrations.push({ ns, dict }); localeRegistered = { ns, dict }; }, bind: () => (key) => `[model-picker-plus]${key}` }
     : undefined,
   effect: (fn) => { if (typeof fn === 'function') fn(); return () => {}; },
   inject: (names, callback) => {
@@ -333,6 +378,16 @@ check('the native slot is taken over by default',
 plugin.__test.setOfficialSelect({ ModelSelect: () => null });
 plugin.apply(ctx);
 check('registers locale dictionary', localeRegistered?.ns === 'model-picker-plus');
+// 键集一致性：同一次注册里，任何语言缺键都会在界面上回退成 key 原文，
+// 而「翻译齐全」的假象只有逐语言比对才能拆穿。
+for (const reg of localeRegistrations) {
+  const names = Object.keys(reg.dict);
+  const base = Object.keys(reg.dict[names[0]] ?? {}).sort();
+  const bad = names.filter(n => JSON.stringify(Object.keys(reg.dict[n] ?? {}).sort()) !== JSON.stringify(base));
+  check(`locale ${reg.ns}: every declared language has the same key set`,
+    bad.length === 0,
+    `languages=${names.join(',')} mismatched=${bad.join(',')}`);
+}
 check('injects the native model slot', injectedSlots.includes('conversation.input.model'), injectedSlots.join(','));
 check('injects a settings page for the usage ledger', injectedSlots.includes('settings.section'), injectedSlots.join(','));
 // 官方标签插槽：这是「只改名字渲染、不接管选择器」的正式接入点。

@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-picker-plus",
-  "version": "0.7.4",
+  "version": "0.7.5",
   "description": "A grouped, searchable replacement for the DSH composer model selector.",
   "type": "module",
   "engines": {
@@ -28,7 +28,7 @@
     "lib/official-model-selection.js"
   ],
   "scripts": {
-    "test": "node --check client.js && node --check index.js && node tests/client.mjs && node tests/host-usage.mjs && node tests/host-apply.mjs && node tests/host-client-wiring.mjs",
+    "test": "node --check client.js && node --check index.js && node tests/client.mjs && node tests/host-usage.mjs && node tests/host-apply.mjs && node tests/host-client-wiring.mjs && node tests/host-update.mjs",
     "update:metadata": "node scripts/update-model-metadata.mjs",
     "update:brand-icons": "node scripts/update-brand-icons.mjs && node scripts/preview-brand-icons.mjs",
     "update:brand-logos": "node scripts/update-brand-logos.mjs && node scripts/render-brand-logos.mjs"

@@ -227,6 +227,151 @@ export function registerUsageRpc(connection, service) {
   return true;
 }
 
+// ── 更新检查 ────────────────────────────────────────────────────────────
+// 三态 hasUpdate（true / false / null）是这里唯一的契约：「查不到」绝不
+// 伪装成「已是最新」。双数据源 + TTL + 手动冷却，避免限流时误报。
+export const UPDATE_REPO = 'objectyan/dsh-model-picker-plus';
+export const UPDATE_API_TTL_MS = 6 * 60 * 60 * 1000;
+export const UPDATE_FALLBACK_TTL_MS = 60 * 60 * 1000;
+export const UPDATE_MIN_INTERVAL_MS = 30 * 1000;
+const UPDATE_TIMEOUT_MS = 8000;
+
+export function parseVersion(text) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(String(text ?? '').trim());
+  if (!match) return null;
+  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), pre: match[4] ?? '' };
+}
+
+export function compareVersions(a, b) {
+  const left = typeof a === 'string' ? parseVersion(a) : a;
+  const right = typeof b === 'string' ? parseVersion(b) : b;
+  if (!left || !right) return null;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (left[key] !== right[key]) return left[key] > right[key] ? 1 : -1;
+  }
+  // 正式版高于同号预发布版（0.7.5 > 0.7.5-alpha.1）。
+  if (left.pre === right.pre) return 0;
+  if (!left.pre) return 1;
+  if (!right.pre) return -1;
+  return left.pre > right.pre ? 1 : -1;
+}
+
+export function resolveUpdatePayload(currentVersion, latestTag) {
+  const current = parseVersion(currentVersion);
+  const latest = parseVersion(latestTag);
+  if (!latest || !current) {
+    return { currentVersion: currentVersion ?? null, latestTag: latestTag ?? null, hasUpdate: null,
+      reason: !latest ? 'latest-unparsable' : 'current-unparsable' };
+  }
+  return { currentVersion, latestTag, hasUpdate: compareVersions(latest, current) > 0, reason: null };
+}
+
+export function createUpdateChecker(options = {}) {
+  const now = options.now ?? Date.now;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const currentVersion = options.currentVersion ?? '0.0.0';
+  const repo = options.repo ?? UPDATE_REPO;
+  let cache = null;      // { at, tag, source, ttl }
+  let inFlight = null;
+  let lastManualAt = Number.NEGATIVE_INFINITY;
+
+  const withTimeout = async (fn) => {
+    if (typeof AbortController !== 'function') return fn(undefined);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), UPDATE_TIMEOUT_MS);
+    try { return await fn(controller.signal); } finally { clearTimeout(timer); }
+  };
+
+  const fetchLatest = async () => {
+    // 源 1：GitHub API（最新正式 release）。
+    try {
+      const tag = await withTimeout(async (signal) => {
+        const response = await fetchImpl(`https://api.github.com/repos/${repo}/releases/latest`, {
+          headers: { accept: 'application/vnd.github+json' }, signal,
+        });
+        if (!response?.ok) return null;
+        const body = await response.json();
+        return typeof body?.tag_name === 'string' ? body.tag_name : null;
+      });
+      if (tag) return { tag, source: 'api', ttl: UPDATE_API_TTL_MS };
+    } catch { /* 限流 / 网络失败都落到源 2 */ }
+    // 源 2：releases/latest 的 302 Location（CDN，可能滞后，但只会少报）。
+    try {
+      const tag = await withTimeout(async (signal) => {
+        const response = await fetchImpl(`https://github.com/${repo}/releases/latest`, { redirect: 'manual', signal });
+        const location = response?.headers?.get?.('location') ?? '';
+        const match = /\/releases\/tag\/([^/?#]+)$/.exec(location);
+        return match ? decodeURIComponent(match[1]) : null;
+      });
+      if (tag) return { tag, source: 'redirect', ttl: UPDATE_FALLBACK_TTL_MS };
+    } catch { /* 两个源都失败 → 未知 */ }
+    return null;
+  };
+
+  const check = async ({ manual = false } = {}) => {
+    const at = now();
+    if (cache && at - cache.at < cache.ttl) {
+      return { ...resolveUpdatePayload(currentVersion, cache.tag), source: cache.source, checkedAt: cache.at, cached: true, throttled: false };
+    }
+    if (manual && at - lastManualAt < UPDATE_MIN_INTERVAL_MS) {
+      return { ...resolveUpdatePayload(currentVersion, cache?.tag ?? null), source: cache?.source ?? null, checkedAt: cache?.at ?? null, cached: Boolean(cache), throttled: true };
+    }
+    if (inFlight) return inFlight;
+    if (manual) lastManualAt = at;
+    inFlight = (async () => {
+      try {
+        const found = await fetchLatest();
+        if (!found) return { ...resolveUpdatePayload(currentVersion, null), source: null, checkedAt: null, cached: false, throttled: false };
+        cache = { at: now(), tag: found.tag, source: found.source, ttl: found.ttl };
+        return { ...resolveUpdatePayload(currentVersion, found.tag), source: found.source, checkedAt: cache.at, cached: false, throttled: false };
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+
+  return { check, currentVersion };
+}
+
+export function registerUpdateRpc(connection, updater) {
+  const endpoint = 'update';
+  const method = `${RPC_NAMESPACE}/${endpoint}`;
+  const handle = async (requestedMethod, payload) => {
+    const fail = (code, message) => ({ ok: false, error: { code, message, details: {} } });
+    if (requestedMethod !== method) return fail('BAD_REQUEST', 'Method does not match its endpoint');
+    if (!object(payload)) return fail('BAD_REQUEST', 'Expected an object');
+    const allowed = ['manual'];
+    if (Object.keys(payload).some(key => !allowed.includes(key))) return fail('BAD_REQUEST', 'Unknown query field');
+    if (payload.manual !== undefined && typeof payload.manual !== 'boolean') return fail('BAD_REQUEST', 'Invalid manual');
+    try { return { ok: true, value: await updater.check({ manual: payload.manual === true }) }; }
+    catch { return fail('UPDATE_CHECK_FAILED', 'Could not check for updates'); }
+  };
+  const fetch = connection?.fetch;
+  if (typeof fetch?.register !== 'function') return false;
+  fetch.register({
+    path: `/api/${RPC_NAMESPACE}/${endpoint}`,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      if (request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
+        return new Response('content type must be application/json', { status: 415 });
+      }
+      let body;
+      try { body = await request.json(); } catch { return new Response('invalid JSON', { status: 400 }); }
+      const rpcId = body?.rpcId;
+      if (body?.type !== 'client-request' || typeof rpcId !== 'string') {
+        return new Response('invalid update request', { status: 400 });
+      }
+      let result;
+      try { result = await handle(body.method, body.payload); }
+      catch { result = { ok: false, error: { code: 'INTERNAL', message: 'Update request failed', details: {} } }; }
+      return Response.json({ type: 'server-response', rpcId, result });
+    },
+  });
+  return true;
+}
+
 export function apply(ctx, config = {}) {
   // Explicit plugin-owned path or standard DSH_HOME, never guessed storage service properties.
   const dir = config.dataDir ?? join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'dsh-model-picker-plus');
@@ -246,6 +391,13 @@ export function apply(ctx, config = {}) {
           historicalDuplicatesExcluded: false, note: 'Collection starts when enabled; older provider usage may be incomplete.' } };
     },
   };
+  const updater = createUpdateChecker({
+    currentVersion: (() => {
+      try { return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version ?? '0.0.0'; }
+      catch { return '0.0.0'; }
+    })(),
+    fetch: globalThis.fetch,
+  });
   // Missing ctx.on (bare test contexts, degraded hosts) must not throw: the
   // ledger simply collects nothing rather than breaking plugin load.
   if (typeof ctx?.on === 'function') {
@@ -264,11 +416,19 @@ export function apply(ctx, config = {}) {
     const hasFetch = typeof connection?.fetch?.register === 'function';
     if (!hasFetch) { note(`RPC-SKIP connection via ${via} exposes no fetch.register`); return false; }
     try {
-      const ok = registerUsageRpc(connection, service);
-      note(ok
-        ? `RPC-OK fetch.register(/api/${RPC_NAMESPACE}/snapshot) via ${via}`
-        : `RPC-SKIP ${via} reported no usable fetch channel`);
-      return ok;
+      if (!registered) {
+        registered = registerUsageRpc(connection, service);
+        note(registered
+          ? `RPC-OK fetch.register(/api/${RPC_NAMESPACE}/snapshot) via ${via}`
+          : `RPC-SKIP ${via} reported no usable fetch channel`);
+      }
+      if (!updateRegistered) {
+        updateRegistered = registerUpdateRpc(connection, updater);
+        note(updateRegistered
+          ? `RPC-OK fetch.register(/api/${RPC_NAMESPACE}/update) via ${via}`
+          : `RPC-SKIP update endpoint via ${via}`);
+      }
+      return registered && updateRegistered;
     } catch (error) {
       note(`RPC-FAIL ${via}: ${error?.message ?? error}`);
       return false;
@@ -276,13 +436,14 @@ export function apply(ctx, config = {}) {
   };
   // 注册成功后就不再重试，避免重复注册（handle 重复注册会互相覆盖）。
   let registered = false;
+  let updateRegistered = false;
   const attempt = (via) => {
-    if (registered) return true;
+    if (registered && updateRegistered) return true;
     try {
       const conn = typeof ctx.get === 'function' ? ctx.get('connection') : undefined;
       if (!conn) { note(`RPC-PENDING connection not ready (${via})`); return false; }
-      registered = tryRegister(conn, via);
-      return registered;
+      tryRegister(conn, via);
+      return registered && updateRegistered;
     } catch (error) {
       note(`RPC-GET-FAIL ${via}: ${error?.message ?? error}`);
       return false;
@@ -296,9 +457,9 @@ export function apply(ctx, config = {}) {
   if (typeof ctx.inject === 'function') {
     try {
       ctx.inject(['connection'], (scope) => {
-        if (registered) return;
+        if (registered && updateRegistered) return;
         const conn = scope?.connection ?? (typeof scope?.get === 'function' ? scope.get('connection') : undefined);
-        if (conn) registered = tryRegister(conn, 'ctx.inject([connection])');
+        if (conn) tryRegister(conn, 'ctx.inject([connection])');
       });
     } catch (error) {
       note(`RPC-INJECT-FAIL ${error?.message ?? error}`);
@@ -306,4 +467,4 @@ export function apply(ctx, config = {}) {
   }
   return service;
 }
-export const __test = { normalizeUsage, normalizeFinish, wrapStream, appendRecord, summarize, buildUsageIndex, totalOf, LEDGER_FILE };
+export const __test = { parseVersion, compareVersions, resolveUpdatePayload, createUpdateChecker, UPDATE_API_TTL_MS, UPDATE_FALLBACK_TTL_MS, UPDATE_MIN_INTERVAL_MS, normalizeUsage, normalizeFinish, wrapStream, appendRecord, summarize, buildUsageIndex, totalOf, LEDGER_FILE };
