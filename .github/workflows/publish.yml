@@ -27,8 +27,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # 可信发布要求 npm CLI >= 11.5.1，Node 22.14+ 自带
-          node-version: '22.14'
+          # 可信发布要求 npm CLI >= 11.5.1；用 Node 22 最新版，npm@latest 才装得上
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
       # Trusted Publishing 需要 npm CLI >= 11.5.1；setup-node 自带的版本可能偏旧。
