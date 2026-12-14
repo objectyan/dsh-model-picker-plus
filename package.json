@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-picker-plus",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "description": "A grouped, searchable replacement for the DSH composer model selector.",
   "type": "module",
   "engines": {

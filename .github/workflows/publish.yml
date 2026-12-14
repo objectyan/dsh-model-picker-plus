@@ -31,6 +31,10 @@ jobs:
           node-version: '22.14'
           registry-url: 'https://registry.npmjs.org'
 
+      # Trusted Publishing 需要 npm CLI >= 11.5.1；setup-node 自带的版本可能偏旧。
+      - name: Update npm CLI
+        run: npm install -g npm@latest
+
       - name: Install dependencies
         run: npm install --no-audit --no-fund
 
