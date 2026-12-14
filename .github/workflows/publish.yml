@@ -10,10 +10,8 @@ name: Publish to npm
 #     Workflow filename:    publish.yml
 
 on:
-  push:
-    tags:
-      - 'v*'
-  # 允许在 Actions 页面手动触发（用于补发/重试）。
+  # 自动发布由 release.yml 完成（npm 可信发布绑定的是那个工作流文件名）。
+  # 这里保留手动触发，用于补发/重试。
   workflow_dispatch:
 
 jobs:

@@ -40,8 +40,18 @@ jobs:
           PKG="$(node -p "require('./package.json').version")"
           [ "$TAG" = "$PKG" ] || { echo "::error::tag v$TAG != package.json $PKG"; exit 1; }
 
-      # npm 发布由 publish.yml 负责（可信发布绑定的是那个工作流文件名）；
-      # 这里只打包并创建 GitHub Release，避免两个工作流同时发布同一版本。
+      # 幂等：版本已在 npm 上就跳过发布（重跑同一 tag 时不会二次发布）。
+      - name: Check if version already on npm
+        id: published
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          VER="$(node -p "require('./package.json').version")"
+          if npm view "$NAME@$VER" version >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Publish to npm
+        if: steps.published.outputs.exists != 'true'
+        run: npm publish --access public --provenance
+
       - name: Pack tarball
         run: npm pack
 
