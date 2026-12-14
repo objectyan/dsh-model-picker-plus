@@ -45,8 +45,14 @@ jobs:
       - name: Pack tarball
         run: npm pack
 
+      # 幂等：重跑同一 tag 时 release 已存在就跳过，而不是把整个工作流跑红。
       # --generate-notes 从提交历史生成更新说明；tgz 作为附件供手动安装。
       - name: Create GitHub Release
-        run: gh release create "$GITHUB_REF_NAME" ./*.tgz --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME already exists"
+          else
+            gh release create "$GITHUB_REF_NAME" ./*.tgz --title "$GITHUB_REF_NAME" --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
