@@ -2140,10 +2140,16 @@ window.__ModuleLoader__.load({
     }
     const ReactDOM = require('react-dom');
     const { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } = React;
+    // 官方团队图标组件（@deepseek-ai/dsh-client-ui-primitives）：宿主没有时退回自绘。
+    let IconAgentsOutlineRegular = null;
+    try {
+      const primitives = require('@deepseek-ai/dsh-client-ui-primitives');
+      IconAgentsOutlineRegular = primitives?.IconAgentsOutlineRegular ?? null;
+    } catch { IconAgentsOutlineRegular = null; }
     const memo = React.memo ?? (component => component);
 
     const NS = 'model-picker-plus';
-    const VERSION = '0.7.7';
+    const VERSION = '0.7.8';
     const RECENTS_KEY = 'dsh-model-picker-plus:recents';
     const FAVORITES_KEY = 'dsh-model-picker-plus:favorites';
     const MAX_RECENTS = 8;
@@ -2277,6 +2283,7 @@ window.__ModuleLoader__.load({
         teamCancel: '取消',
         teamConfirm: '确认停用',
         teamFailed: '无法确认智能体团队协作设置已保存，请重试：{message}',
+        teamEnabledTitle: '智能体团队协作已开启',
         selectTimeout: '切换模型超时，请重试',
         teamTimeout: '智能体团队协作接口超时，请重试',
         teamUnavailable: '当前宿主未提供智能体团队协作接口',
@@ -2452,6 +2459,7 @@ window.__ModuleLoader__.load({
         teamCancel: 'Cancel',
         teamConfirm: 'Disable',
         teamFailed: 'Could not confirm the agent teamwork setting was saved. Try again: {message}',
+        teamEnabledTitle: 'Agent teamwork is on',
         selectTimeout: 'Switching models timed out. Try again.',
         teamTimeout: 'Agent team settings timed out. Try again.',
         teamUnavailable: 'This host does not expose the agent team settings',
@@ -4263,6 +4271,15 @@ window.__ModuleLoader__.load({
       // 行组件在很深的子树上，一层层传 props 只会多出徒增遗漏的接缝。
       setOfficialSlotApi({ renderSlot, resolveText });
       const t = translate;
+      // 与官方 ModelSelect 一致：智能体团队协作开启时，触发条显示团队图标。
+      // 读的是会话的 agentTeam 投影；宿主不提供该投影时视为未开启。
+      let teamProjection = false;
+      if (typeof useProjection === 'function') {
+        try {
+          const rawTeam = useProjection('agentTeam', value => (value && typeof value === 'object' ? value.enabled === true : value === true));
+          teamProjection = rawTeam === true;
+        } catch { teamProjection = false; }
+      }
       const rootRef = useRef(null);
       const triggerRef = useRef(null);
       const menuRef = useRef(null);
@@ -4915,6 +4932,24 @@ window.__ModuleLoader__.load({
         }, ...(currentModel
           ? modelNameNodes({ provider: currentChoice?.group, model: currentModel, placement: 'trigger', selected: true })
           : [triggerText])),
+        // 团队图标：官方用 conversation.input.model.teamIcon 子插槽渲染；
+        // 我们未声明该子插槽，优先尝试 renderSlot，失败则用官方 IconAgentsOutlineRegular。
+        (() => {
+          if (!teamProjection) return null;
+          let slotIcon = null;
+          if (typeof renderSlot === 'function') {
+            try {
+              slotIcon = renderSlot('conversation.input.model.teamIcon', { size: 14 });
+            } catch { slotIcon = null; }
+          }
+          const icon = slotIcon ?? (IconAgentsOutlineRegular ? React.createElement(IconAgentsOutlineRegular, { size: 14 }) : null);
+          if (icon === null || icon === undefined) return null;
+          return React.createElement('span', {
+            'data-team-icon': 'true',
+            title: t('teamEnabledTitle'),
+            style: { display: 'inline-flex', alignItems: 'center', flex: 'none', color: 'inherit' },
+          }, icon);
+        })(),
         currentEffort
           ? React.createElement('span', {
             ref: effortRef,

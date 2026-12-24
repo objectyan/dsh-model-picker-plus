@@ -2168,6 +2168,25 @@ console.log('\n== the shell no longer invents a diagnosis on bind failure ==');
     && /[A-Za-z]{4}/.test(plugin.__test.DICT.en.sessionInUse));
 }
 
+// 团队图标：官方在团队协作开启时于触发条显示团队图标（agentTeam.enabled === true）。
+{
+  const teamOnProps = {
+    locked: false, ...share,
+    useProjection: (name, select) => (select ? select({ enabled: true }) : { enabled: true }),
+    renderSlot: (key, props, options) => ({ type: 'slot', key, props, options }),
+  };
+  const teamOnTree = modules.react.__withState(new Map(), () => reg.component(teamOnProps));
+  const teamOnJson = JSON.stringify(teamOnTree);
+  check('team icon appears in the trigger when agentTeam is enabled',
+    teamOnJson.includes('"data-team-icon":"true"'));
+  const teamOffTree = modules.react.__withState(new Map(), () => reg.component({
+    locked: false, ...share,
+    useProjection: (name, select) => (select ? select({ enabled: false }) : { enabled: false }),
+  }));
+  check('team icon is hidden when agentTeam is disabled',
+    !JSON.stringify(teamOffTree).includes('"data-team-icon":"true"'));
+}
+
 if (failures > 0) {
   console.error(`\n${failures} CHECK(S) FAILED`);
   process.exit(1);
